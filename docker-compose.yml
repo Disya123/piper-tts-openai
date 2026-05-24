@@ -1,0 +1,17 @@
+version: "3.8"
+
+services:
+  piper-tts:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - API_KEY=sk-piper
+      - MODELS_DIR=/models
+      - DEFAULT_VOICE=ru_RU-dmitri-medium
+    volumes:
+      - piper-models:/models
+    restart: unless-stopped
+
+volumes:
+  piper-models:
