@@ -3,6 +3,7 @@ import json
 import time
 import struct
 import subprocess
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Header, Response, Query
@@ -10,7 +11,8 @@ from pydantic import BaseModel, Field
 from urllib.request import urlretrieve
 from urllib.error import URLError
 
-from piper import PiperVoice
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("piper-api")
 
 app = FastAPI(title="Piper TTS API", description="OpenAI-compatible TTS API powered by Piper")
 
@@ -59,6 +61,7 @@ def ensure_model(voice: str) -> str:
     model_path = model_dir / f"{model_name}.onnx"
 
     if model_path.exists():
+        log.info(f"Model {model_name} already cached")
         return str(model_path)
 
     onnx_url, config_url = piper_voice_url(model_name)
@@ -68,24 +71,40 @@ def ensure_model(voice: str) -> str:
     model_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        print(f"Downloading model: {model_name}")
+        log.info(f"Downloading model: {model_name}")
+        log.info(f"ONNX URL: {onnx_url}")
         urlretrieve(onnx_url, str(model_path))
+        log.info(f"Downloading config: {model_name}")
         urlretrieve(config_url, str(model_path) + ".json")
-        print(f"Model {model_name} downloaded successfully")
-    except URLError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to download model {model_name}: {e}")
+        log.info(f"Model {model_name} downloaded successfully")
+    except Exception as e:
+        log.error(f"Failed to download model {model_name}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to download model: {e}")
 
     return str(model_path)
 
 
-def get_voice(voice_name: str) -> tuple:
+def get_voice(voice_name: str):
     model_name = voice_to_model_name(voice_name)
     if model_name in _voices_cache:
         return _voices_cache[model_name]
 
+    try:
+        from piper import PiperVoice
+    except ImportError as e:
+        log.error(f"Cannot import piper: {e}")
+        raise HTTPException(status_code=500, detail=f"Piper package not installed: {e}")
+
     model_path = ensure_model(voice_name)
-    voice_obj = PiperVoice.load(model_path)
-    _voices_cache[model_name] = voice_obj
+    try:
+        log.info(f"Loading model: {model_path}")
+        voice_obj = PiperVoice.load(model_path)
+        _voices_cache[model_name] = voice_obj
+        log.info(f"Model loaded: {model_name}")
+    except Exception as e:
+        log.error(f"Failed to load model {model_name}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
+
     return voice_obj
 
 
@@ -108,21 +127,27 @@ def check_api_key(authorization: str):
 
 
 def synthesize(voice_name: str, text: str, speed: float = 1.0) -> tuple[bytes, int]:
-    voice_obj = get_voice(voice_name)
+    from piper import SynthesisConfig
 
+    voice_obj = get_voice(voice_name)
     length_scale = 1.0 / speed if speed > 0 else LENGTH_SCALE
+
+    syn_config = SynthesisConfig(
+        noise_scale=NOISE_SCALE,
+        length_scale=length_scale,
+        noise_w_scale=NOISE_W,
+    )
 
     audio_buffer = bytearray()
     sample_rate = 22050
 
-    for chunk in voice_obj.synthesize(
-        text,
-        noise_scale=NOISE_SCALE,
-        length_scale=length_scale,
-        noise_w=NOISE_W,
-    ):
-        sample_rate = chunk.sample_rate
-        audio_buffer.extend(chunk.audio_int16_bytes)
+    try:
+        for chunk in voice_obj.synthesize(text, syn_config=syn_config):
+            sample_rate = chunk.sample_rate
+            audio_buffer.extend(chunk.audio_int16_bytes)
+    except Exception as e:
+        log.error(f"Synthesis failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Synthesis failed: {e}")
 
     return bytes(audio_buffer), sample_rate
 
@@ -178,6 +203,7 @@ def convert_audio(raw_audio: bytes, fmt: str, sample_rate: int) -> bytes:
 @app.post("/v1/audio/speech")
 async def create_speech(request: TTSRequest, authorization: str = Header(None)):
     check_api_key(authorization)
+    log.info(f"TTS request: voice={request.voice}, format={request.response_format}")
 
     model_name = voice_to_model_name(request.voice)
 
@@ -186,12 +212,15 @@ async def create_speech(request: TTSRequest, authorization: str = Header(None)):
     except HTTPException:
         raise
     except Exception as e:
+        log.error(f"Unexpected error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
     if not raw_audio:
         raise HTTPException(status_code=500, detail="Piper produced no audio output")
 
+    log.info(f"Raw audio size: {len(raw_audio)} bytes")
     audio_data = convert_audio(raw_audio, request.response_format, sample_rate)
+    log.info(f"Output size: {len(audio_data)} bytes")
 
     content_types = {
         "mp3": "audio/mpeg",
@@ -252,7 +281,25 @@ async def list_voices(authorization: str = Header(None)):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "models_dir": MODELS_DIR}
+    models_path = Path(MODELS_DIR)
+    cached = []
+    if models_path.exists():
+        for d in models_path.iterdir():
+            if d.is_dir() and list(d.glob("*.onnx")):
+                cached.append(d.name)
+
+    try:
+        from piper import PiperVoice
+        piper_ok = True
+    except ImportError:
+        piper_ok = False
+
+    return {
+        "status": "ok",
+        "piper_installed": piper_ok,
+        "models_dir": str(MODELS_DIR),
+        "cached_models": cached,
+    }
 
 
 @app.get("/")
