@@ -11,10 +11,18 @@ def piper_voice_url(model_name: str):
     parts = model_name.split("-")
     if len(parts) < 3:
         return None, None
-    lang_code = parts[0]
-    lang_region = parts[1]
-    speaker = parts[2]
-    quality = parts[3] if len(parts) > 3 else "medium"
+
+    lang_full = parts[0]
+
+    if "_" in lang_full:
+        lang_code, lang_region = lang_full.split("_", 1)
+    else:
+        lang_code = lang_full
+        lang_region = lang_full
+
+    speaker = parts[1]
+    quality = parts[2]
+
     base = f"https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/{lang_code}/{lang_code}_{lang_region}/{speaker}/{quality}/{lang_code}_{lang_region}-{speaker}-{quality}"
     return f"{base}.onnx", f"{base}.onnx.json"
 
