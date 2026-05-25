@@ -1,26 +1,24 @@
 import os
 import json
-import subprocess
 import time
 import struct
+import subprocess
 from pathlib import Path
-from functools import lru_cache
 
 from fastapi import FastAPI, HTTPException, Header, Response, Query
 from pydantic import BaseModel, Field
-from typing import Optional
 from urllib.request import urlretrieve
 from urllib.error import URLError
 
+from piper import PiperVoice
 
 app = FastAPI(title="Piper TTS API", description="OpenAI-compatible TTS API powered by Piper")
 
 API_KEY = os.environ.get("API_KEY", "sk-piper")
 MODELS_DIR = os.environ.get("MODELS_DIR", "/models")
-NOISE_SCALE = os.environ.get("NOISE_SCALE", "0.667")
-LENGTH_SCALE = os.environ.get("LENGTH_SCALE", "1.0")
-NOISE_W = os.environ.get("NOISE_W", "0.8")
-
+NOISE_SCALE = float(os.environ.get("NOISE_SCALE", "0.667"))
+LENGTH_SCALE = float(os.environ.get("LENGTH_SCALE", "1.0"))
+NOISE_W = float(os.environ.get("NOISE_W", "0.8"))
 DEFAULT_VOICE = os.environ.get("DEFAULT_VOICE", "ru_RU-dmitri-medium")
 
 VOICE_MAP = {
@@ -32,6 +30,8 @@ VOICE_MAP = {
     "shimmer": "es_ES-carlfm-medium",
 }
 
+_voices_cache: dict = {}
+
 
 def voice_to_model_name(voice: str) -> str:
     if voice in VOICE_MAP:
@@ -39,16 +39,6 @@ def voice_to_model_name(voice: str) -> str:
     if "_" in voice:
         return voice
     return DEFAULT_VOICE
-
-
-def parse_model_name(name: str):
-    parts = name.split("-")
-    if len(parts) >= 3:
-        lang = f"{parts[0]}-{parts[1]}"
-        speaker = parts[2]
-        quality = parts[3] if len(parts) > 3 else "medium"
-        return lang.replace("-", "_"), speaker, quality
-    return None, None, None
 
 
 def piper_voice_url(model_name: str):
@@ -59,19 +49,17 @@ def piper_voice_url(model_name: str):
     lang_region = parts[1]
     speaker = parts[2]
     quality = parts[3] if len(parts) > 3 else "medium"
-
     base = f"https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/{lang_code}/{lang_code}_{lang_region}/{speaker}/{quality}/{lang_code}_{lang_region}-{speaker}-{quality}"
     return f"{base}.onnx", f"{base}.onnx.json"
 
 
-def ensure_model(voice: str) -> tuple[str, str]:
+def ensure_model(voice: str) -> str:
     model_name = voice_to_model_name(voice)
     model_dir = Path(MODELS_DIR) / model_name
     model_path = model_dir / f"{model_name}.onnx"
-    config_path = model_dir / f"{model_name}.onnx.json"
 
-    if model_path.exists() and config_path.exists():
-        return str(model_path), str(config_path)
+    if model_path.exists():
+        return str(model_path)
 
     onnx_url, config_url = piper_voice_url(model_name)
     if not onnx_url:
@@ -82,12 +70,23 @@ def ensure_model(voice: str) -> tuple[str, str]:
     try:
         print(f"Downloading model: {model_name}")
         urlretrieve(onnx_url, str(model_path))
-        urlretrieve(config_url, str(config_path))
+        urlretrieve(config_url, str(model_path) + ".json")
         print(f"Model {model_name} downloaded successfully")
     except URLError as e:
         raise HTTPException(status_code=500, detail=f"Failed to download model {model_name}: {e}")
 
-    return str(model_path), str(config_path)
+    return str(model_path)
+
+
+def get_voice(voice_name: str) -> tuple:
+    model_name = voice_to_model_name(voice_name)
+    if model_name in _voices_cache:
+        return _voices_cache[model_name]
+
+    model_path = ensure_model(voice_name)
+    voice_obj = PiperVoice.load(model_path)
+    _voices_cache[model_name] = voice_obj
+    return voice_obj
 
 
 class TTSRequest(BaseModel):
@@ -108,34 +107,24 @@ def check_api_key(authorization: str):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
-def synthesize_piper(text: str, model_path: str, config_path: str, speed: float = 1.0) -> bytes:
-    length_scale = str(1.0 / speed) if speed > 0 else LENGTH_SCALE
+def synthesize(voice_name: str, text: str, speed: float = 1.0) -> tuple[bytes, int]:
+    voice_obj = get_voice(voice_name)
 
-    cmd = [
-        "piper",
-        "--model", model_path,
-        "--config", config_path,
-        "--noise-scale", NOISE_SCALE,
-        "--length-scale", length_scale,
-        "--noise-w", NOISE_W,
-        "--output-raw",
-    ]
+    length_scale = 1.0 / speed if speed > 0 else LENGTH_SCALE
 
-    result = subprocess.run(cmd, input=text, capture_output=True)
+    audio_buffer = bytearray()
+    sample_rate = 22050
 
-    if result.returncode != 0:
-        raise HTTPException(status_code=500, detail=f"Piper error: {result.stderr.decode()}")
+    for chunk in voice_obj.synthesize(
+        text,
+        noise_scale=NOISE_SCALE,
+        length_scale=length_scale,
+        noise_w=NOISE_W,
+    ):
+        sample_rate = chunk.sample_rate
+        audio_buffer.extend(chunk.audio_int16_bytes)
 
-    return result.stdout
-
-
-def get_sample_rate(config_path: str) -> int:
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
-        return config.get("audio", {}).get("sample_rate", 22050)
-    except Exception:
-        return 22050
+    return bytes(audio_buffer), sample_rate
 
 
 def raw_to_wav(raw_audio: bytes, sample_rate: int = 22050, channels: int = 1, sample_width: int = 2) -> bytes:
@@ -190,11 +179,10 @@ def convert_audio(raw_audio: bytes, fmt: str, sample_rate: int) -> bytes:
 async def create_speech(request: TTSRequest, authorization: str = Header(None)):
     check_api_key(authorization)
 
-    model_path, config_path = ensure_model(request.voice)
+    model_name = voice_to_model_name(request.voice)
 
     try:
-        sample_rate = get_sample_rate(config_path)
-        raw_audio = synthesize_piper(request.input, model_path, config_path, request.speed)
+        raw_audio, sample_rate = synthesize(model_name, request.input, request.speed)
     except HTTPException:
         raise
     except Exception as e:
@@ -251,14 +239,12 @@ async def get_model(model_id: str, authorization: str = Header(None)):
 @app.get("/v1/voices")
 async def list_voices(authorization: str = Header(None)):
     check_api_key(authorization)
-    voices = {}
-    for alias, model_name in VOICE_MAP.items():
-        voices[alias] = model_name
+    voices = dict(VOICE_MAP)
 
     models_path = Path(MODELS_DIR)
     if models_path.exists():
         for d in models_path.iterdir():
-            if d.is_dir() and (d / f"{d.name}.onnx").exists():
+            if d.is_dir() and list(d.glob("*.onnx")):
                 voices[d.name] = d.name
 
     return {"voices": voices}

@@ -1,19 +1,42 @@
 import os
-import urllib.request
+import sys
+from pathlib import Path
+from urllib.request import urlretrieve
 
-MODEL_URL = os.environ.get("MODEL_URL", "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx")
-MODEL_CONFIG_URL = os.environ.get("MODEL_CONFIG_URL", "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json")
-MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
+MODEL_NAME = os.environ.get("DEFAULT_VOICE", "ru_RU-dmitri-medium")
+MODELS_DIR = os.environ.get("MODELS_DIR", "/models")
 
 
-def download(url: str, path: str):
-    print(f"Downloading {url} -> {path}")
-    urllib.request.urlretrieve(url, path)
-    print(f"Saved: {path}")
+def piper_voice_url(model_name: str):
+    parts = model_name.split("-")
+    if len(parts) < 3:
+        return None, None
+    lang_code = parts[0]
+    lang_region = parts[1]
+    speaker = parts[2]
+    quality = parts[3] if len(parts) > 3 else "medium"
+    base = f"https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/{lang_code}/{lang_code}_{lang_region}/{speaker}/{quality}/{lang_code}_{lang_region}-{speaker}-{quality}"
+    return f"{base}.onnx", f"{base}.onnx.json"
 
 
 if __name__ == "__main__":
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    download(MODEL_URL, os.path.join(MODEL_DIR, "model.onnx"))
-    download(MODEL_CONFIG_URL, os.path.join(MODEL_DIR, "model.onnx.json"))
-    print("Default model downloaded!")
+    model_name = MODEL_NAME
+    model_dir = Path(MODELS_DIR) / model_name
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    onnx_url, config_url = piper_voice_url(model_name)
+    if not onnx_url:
+        print(f"Cannot resolve URL for model: {model_name}")
+        sys.exit(1)
+
+    model_path = model_dir / f"{model_name}.onnx"
+    config_path = model_dir / f"{model_name}.onnx.json"
+
+    print(f"Downloading default model: {model_name}")
+    urlretrieve(onnx_url, str(model_path))
+    print(f"Saved: {model_path}")
+
+    urlretrieve(config_url, str(config_path))
+    print(f"Saved: {config_path}")
+
+    print("Done!")
